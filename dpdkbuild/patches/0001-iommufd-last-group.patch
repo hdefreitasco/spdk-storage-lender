@@ -1,0 +1,148 @@
+diff --git i/dpdk/lib/eal/linux/eal.c w/dpdk/lib/eal/linux/eal.c
+index 52efb86..8962230 100644
+--- i/dpdk/lib/eal/linux/eal.c
++++ w/dpdk/lib/eal/linux/eal.c
+@@ -1335,6 +1335,9 @@ rte_eal_cleanup(void)
+ #endif
+ 	rte_mp_channel_cleanup();
+ 	eal_bus_cleanup();
++#ifdef VFIO_PRESENT
++	vfio_mem_event_cleanup();
++#endif
+ 	rte_eal_alarm_cleanup();
+ 	rte_trace_save();
+ 	eal_trace_fini();
+diff --git i/dpdk/lib/eal/linux/eal_vfio.c w/dpdk/lib/eal/linux/eal_vfio.c
+index 805f0ff..51a6639 100644
+--- i/dpdk/lib/eal/linux/eal_vfio.c
++++ w/dpdk/lib/eal/linux/eal_vfio.c
+@@ -9,6 +9,10 @@
+ #include <sys/ioctl.h>
+ #include <dirent.h>
+ 
++#if __has_include(<linux/iommufd.h>)
++#include <linux/iommufd.h>
++#endif
++
+ #include <rte_errno.h>
+ #include <rte_log.h>
+ #include <rte_memory.h>
+@@ -55,6 +59,7 @@ struct vfio_config {
+ /* per-process VFIO config */
+ static struct vfio_config vfio_cfgs[VFIO_MAX_CONTAINERS];
+ static struct vfio_config *default_vfio_cfg = &vfio_cfgs[0];
++static bool vfio_mem_event_registered;
+ 
+ static int vfio_type1_dma_map(int);
+ static int vfio_type1_dma_mem_map(int, uint64_t, uint64_t, uint64_t, int);
+@@ -656,6 +661,35 @@ next:
+ 	}
+ }
+ 
++void
++vfio_mem_event_cleanup(void)
++{
++	if (vfio_mem_event_registered) {
++		rte_mem_event_callback_unregister(VFIO_MEM_EVENT_CLB_NAME, NULL);
++		vfio_mem_event_registered = false;
++	}
++}
++
++static bool
++vfio_has_compat_ioas(int fd)
++{
++#ifdef IOMMU_VFIO_IOAS
++	struct iommu_vfio_ioas ioas = {
++		.size = sizeof(ioas),
++		.op = IOMMU_VFIO_IOAS_GET,
++	};
++	int ret;
++
++	do {
++		ret = ioctl(fd, IOMMU_VFIO_IOAS, &ioas);
++	} while (ret < 0 && errno == EINTR);
++	return ret == 0;
++#else
++	RTE_SET_USED(fd);
++	return false;
++#endif
++}
++
+ static int
+ vfio_sync_default_container(void)
+ {
+@@ -905,13 +939,17 @@ rte_vfio_setup_device(const char *sysfs_base, const char *dev_addr,
+ 			}
+ 			rte_spinlock_recursive_unlock(&user_mem_maps->lock);
+ 
+-			/* register callback for mem events */
+-			if (vfio_cfg == default_vfio_cfg)
++			/* The callback may still be installed after the last group closed. */
++			ret = 0;
++			if (vfio_cfg == default_vfio_cfg && !vfio_mem_event_registered) {
+ 				ret = rte_mem_event_callback_register(
+ 					VFIO_MEM_EVENT_CLB_NAME,
+ 					vfio_mem_event_callback, NULL);
+-			else
+-				ret = 0;
++				if (!ret) {
++					vfio_mem_event_registered = true;
++					EAL_LOG(DEBUG, "Installed memory event callback for VFIO");
++				}
++			}
+ 			/* unlock memory hotplug */
+ 			rte_mcfg_mem_read_unlock();
+ 
+@@ -921,8 +959,6 @@ rte_vfio_setup_device(const char *sysfs_base, const char *dev_addr,
+ 			}
+ 			if (ret)
+ 				EAL_LOG(DEBUG, "Memory event callbacks not supported");
+-			else
+-				EAL_LOG(DEBUG, "Installed memory event callback for VFIO");
+ 		}
+ 	} else if (rte_eal_process_type() != RTE_PROC_PRIMARY &&
+ 			vfio_cfg == default_vfio_cfg &&
+@@ -1033,11 +1069,6 @@ rte_vfio_release_device(const char *sysfs_base, const char *dev_addr,
+ 	vfio_cfg = get_vfio_cfg_by_group_num(iommu_group_num);
+ 	vfio_cfg = vfio_cfg ? vfio_cfg : default_vfio_cfg;
+ 
+-	/* At this point we got an active group. Closing it will make the
+-	 * container detachment. If this is the last active group, VFIO kernel
+-	 * code will unset the container and the IOMMU mappings.
+-	 */
+-
+ 	/* Closing a device */
+ 	if (close(vfio_dev_fd) < 0) {
+ 		EAL_LOG(INFO, "Error when closing vfio_dev_fd for %s",
+@@ -1067,13 +1098,14 @@ rte_vfio_release_device(const char *sysfs_base, const char *dev_addr,
+ 		}
+ 	}
+ 
+-	/* if there are no active device groups, unregister the callback to
+-	 * avoid spurious attempts to map/unmap memory from VFIO.
++	/* Legacy VFIO drops its DMA mappings when the last group closes.
++	 * An iommufd compatibility IOAS survives, so keep processing memory
++	 * events to remove mappings before their backing pages go away.
+ 	 */
+ 	if (vfio_cfg == default_vfio_cfg && vfio_cfg->vfio_active_groups == 0 &&
+-			rte_eal_process_type() != RTE_PROC_SECONDARY)
+-		rte_mem_event_callback_unregister(VFIO_MEM_EVENT_CLB_NAME,
+-				NULL);
++			vfio_mem_event_registered &&
++			!vfio_has_compat_ioas(vfio_cfg->vfio_container_fd))
++		vfio_mem_event_cleanup();
+ 
+ 	/* success */
+ 	ret = 0;
+diff --git i/dpdk/lib/eal/linux/eal_vfio.h w/dpdk/lib/eal/linux/eal_vfio.h
+index 23a787a..3574969 100644
+--- i/dpdk/lib/eal/linux/eal_vfio.h
++++ w/dpdk/lib/eal/linux/eal_vfio.h
+@@ -134,6 +134,7 @@ vfio_has_supported_extensions(int vfio_container_fd);
+ 
+ int vfio_mp_sync_setup(void);
+ void vfio_mp_sync_cleanup(void);
++void vfio_mem_event_cleanup(void);
+ 
+ #define EAL_VFIO_MP "eal_vfio_mp_sync"
+ 

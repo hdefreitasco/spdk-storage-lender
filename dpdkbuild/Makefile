@@ -5,6 +5,7 @@
 #
 
 SPDK_ROOT_DIR := $(abspath $(CURDIR)/..)
+DPDK_PATCHES := $(sort $(wildcard $(CURDIR)/patches/*.patch))
 include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
 
 .PHONY: all clean install uninstall
@@ -221,7 +222,20 @@ all: $(SPDK_ROOT_DIR)/dpdk/build-tmp
 		env -u MAKEFLAGS meson install -C $(SPDK_ROOT_DIR)/dpdk/build-tmp --only-changed > /dev/null; \
 	fi
 
+# Patches are applied in place and not tracked. If a patch is changed or removed,
+# restore the DPDK sources first (git -C dpdk checkout .) and rebuild.
+$(SPDK_ROOT_DIR)/dpdk/build-tmp: $(CURDIR)/Makefile $(DPDK_PATCHES)
+
 $(SPDK_ROOT_DIR)/dpdk/build-tmp: $(SPDK_ROOT_DIR)/mk/cc.mk $(SPDK_ROOT_DIR)/include/spdk/config.h
+	$(Q)for p in $(DPDK_PATCHES); do \
+		if patch -p2 -d "$(SPDK_ROOT_DIR)/dpdk" -R --dry-run -s -f < "$$p" > /dev/null 2>&1; then \
+			echo "DPDK patch already applied: $$p"; \
+		elif patch -p2 -d "$(SPDK_ROOT_DIR)/dpdk" -N -f --dry-run -s < "$$p" > /dev/null 2>&1; then \
+			patch -p2 -d "$(SPDK_ROOT_DIR)/dpdk" -N -f < "$$p" || exit 1; \
+		else \
+			echo "DPDK patch does not apply, restore the DPDK sources and retry: $$p" >&2; exit 1; \
+		fi; \
+	done
 	$(Q)rm -rf $(SPDK_ROOT_DIR)/dpdk/build $(SPDK_ROOT_DIR)/dpdk/build-tmp
 	$(Q)cd "$(SPDK_ROOT_DIR)/dpdk"; CC="$(SUB_CC)" meson setup --prefix="$(MESON_PREFIX)" --libdir lib -Dc_args="$(DPDK_CFLAGS)" -Dc_link_args="$(DPDK_LDFLAGS)" $(DPDK_OPTS) -Denable_drivers="$(DPDK_ENABLED_DRIVERS)" -Ddisable_libs="$(DPDK_DISABLED_LIBS)" $(DPDK_DISABLED_APPS) $(DPDKBUILD_FLAGS) build-tmp
 	$(Q)sed $(SED_INPLACE_FLAG) 's/#define RTE_EAL_PMD_PATH .*/#define RTE_EAL_PMD_PATH ""/g' $(SPDK_ROOT_DIR)/dpdk/build-tmp/rte_build_config.h
